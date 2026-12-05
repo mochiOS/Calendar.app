@@ -1,5 +1,6 @@
-use crate::date::{Date, WEEKDAYS, parse_time, time_label};
-use crate::store::{Event, Store, storage_path};
+use crate::date::{Date, parse_time, time_label, weekdays};
+use crate::store::{Event, EventValidation, Store, storage_path};
+use appcore::localization::Language;
 use appcore::prelude::*;
 use appcore::viewkit::event::{EventContext, EventResult, ViewEvent};
 use appcore::viewkit::platform::Key;
@@ -31,6 +32,7 @@ struct Model {
     last_clock: Instant,
 }
 struct Core {
+    language: Language,
     model: RefCell<Model>,
     action: Rc<Cell<Option<Action>>>,
     toolbar: ActionToolbarState<Action>,
@@ -54,9 +56,9 @@ fn button(label: &str, action: Action, pending: &Rc<Cell<Option<Action>>>) -> Bu
 impl CalendarView {
     pub fn new() -> Self {
         let loaded = storage_path().and_then(Store::load);
-        Self::with_store(loaded)
+        Self::with_store(loaded, Language::current())
     }
-    fn with_store(loaded: Result<Store, String>) -> Self {
+    fn with_store(loaded: Result<Store, String>, language: Language) -> Self {
         let today = Date::today().unwrap_or(Date {
             year: 1970,
             month: 1,
@@ -69,6 +71,7 @@ impl CalendarView {
         let action = Rc::new(Cell::new(None));
         Self {
             core: Rc::new(Core {
+                language,
                 model: RefCell::new(Model {
                     month: Date { day: 1, ..today },
                     selected: today,
@@ -86,6 +89,9 @@ impl CalendarView {
                 editor: RefCell::new(None),
             }),
         }
+    }
+    pub(crate) fn language(&self) -> Language {
+        self.core.language
     }
     fn day_button(
         &self,
@@ -113,13 +119,15 @@ impl CalendarView {
                 today: date == today,
                 titles: entries.clone(),
                 event_count: events.len(),
+                language: self.language(),
             })
             .accessibility_selected(date == selected)
-            .accessibility_label(format!(
-                "{date}, {} events{}{}",
+            .accessibility_label(day_accessibility_label(
+                date,
                 events.len(),
-                if date == today { ", today" } else { "" },
-                if date == selected { ", selected" } else { "" }
+                date == today,
+                date == selected,
+                self.language(),
             ))
             .on_click(move || action.set(Some(Action::Select(date))))
     }
@@ -134,9 +142,13 @@ impl CalendarView {
         let action = self.core.action.clone();
         let id = event.id;
         let detail = if event.location.is_empty() {
-            event_time(event)
+            event_time(event, self.language())
         } else {
-            format!("{} · {}", event_time(event), event.location)
+            format!(
+                "{} · {}",
+                event_time(event, self.language()),
+                event.location
+            )
         };
         ListRow::with_interaction(interaction, &event.title)
             .subtitle(detail)
@@ -145,6 +157,7 @@ impl CalendarView {
     }
     fn toolbar(&self) -> ActionToolbar<Action> {
         let model = self.core.model.borrow();
+        let language = self.language();
         let make = |label: &str, action: Action| {
             let interaction = self
                 .core
@@ -158,23 +171,26 @@ impl CalendarView {
                 .on_click(move || pending.set(Some(action)))
         };
         ActionToolbar::new(self.core.toolbar.clone())
-            .title(model.month.month_title())
+            .title(model.month.month_title(language))
             .leading(
                 Action::Previous,
                 make("", Action::Previous)
                     .leading_symbol(SymbolName::ChevronLeft)
-                    .accessibility_label("Previous month"),
+                    .accessibility_label(language.text("Previous month", "前の月")),
             )
             .leading(
                 Action::Next,
                 make("", Action::Next)
                     .leading_symbol(SymbolName::ChevronRight)
-                    .accessibility_label("Next month"),
+                    .accessibility_label(language.text("Next month", "次の月")),
             )
-            .trailing(Action::Today, make("Today", Action::Today))
+            .trailing(
+                Action::Today,
+                make(language.text("Today", "今日"), Action::Today),
+            )
             .trailing(
                 Action::New,
-                make("New Event", Action::New)
+                make(language.text("New Event", "新規予定"), Action::New)
                     .leading_symbol(SymbolName::Plus)
                     .style(ButtonStyle::Primary)
                     .enabled(model.store.is_some()),
@@ -187,21 +203,18 @@ impl CalendarView {
             .as_ref()
             .map(|store| store.on_date(model.selected).len())
             .unwrap_or(0);
-        let title = format!(
-            "{}, {} {}",
-            WEEKDAYS[model.selected.weekday()],
-            crate::date::MONTHS[model.selected.month as usize - 1],
-            model.selected.day
-        );
-        let subtitle = model.error.clone().unwrap_or_else(|| {
-            if count == 0 {
-                "No events. Add one with New Event.".into()
-            } else if count == 1 {
-                "1 event".into()
-            } else {
-                format!("{count} events")
-            }
-        });
+        let language = self.language();
+        let title = model.selected.day_heading(language);
+        let subtitle = match model.error.as_ref() {
+            Some(error) => language
+                .text(
+                    error,
+                    "予定を読み込めませんでした。カレンダーを開き直してください。",
+                )
+                .to_owned(),
+            None if count == 0 => language.text("No events.", "予定はありません。").to_owned(),
+            None => event_count_label(count, language),
+        };
         VStack::new()
             .alignment(StackAlignment::Stretch)
             .gap(StackGap::None)
@@ -286,8 +299,12 @@ impl CalendarView {
                 } else {
                     None
                 };
-                *self.core.editor.borrow_mut() =
-                    Some(Editor::new(model.selected, event, &self.core.action));
+                *self.core.editor.borrow_mut() = Some(Editor::new(
+                    model.selected,
+                    event,
+                    &self.core.action,
+                    self.language(),
+                ));
             }
             Action::Cancel => {
                 let mut editor = self.core.editor.borrow_mut();
@@ -330,7 +347,10 @@ impl CalendarView {
                     events.push(event.clone());
                 }
                 if let Err(error) = store.save(events) {
-                    editor.error = Some(error);
+                    editor.error = Some(self.language().text(
+                        &error,
+                        "予定を保存できませんでした。入力内容を控えて、カレンダーを開き直してください。",
+                    ).to_owned());
                     return;
                 }
                 if let Some(event) = event {
@@ -356,9 +376,15 @@ struct Frames {
     toolbar: Rect,
     month: Rect,
     agenda: Rect,
+    grid_inset: f32,
+    grid_gap: f32,
+    weekday_height: f32,
 }
 impl Frames {
-    fn new(bounds: Rect, theme: &Theme) -> Self {
+    fn new(bounds: Rect, theme: &Theme, font_scale: f32) -> Self {
+        let grid_inset = theme.spacing.large;
+        let grid_gap = theme.spacing.extra_small;
+        let weekday_height = theme.typography.style(TextRole::Caption).line_height * font_scale;
         let toolbar = Rect::new(
             bounds.origin.x,
             bounds.origin.y,
@@ -371,6 +397,9 @@ impl Frames {
             let side = (bounds.size.width * 0.3).clamp(280.0, 360.0);
             Self {
                 toolbar,
+                grid_inset,
+                grid_gap,
+                weekday_height,
                 month: Rect::new(
                     bounds.origin.x,
                     y,
@@ -383,6 +412,9 @@ impl Frames {
             let top = (height * 0.60).max(0.0);
             Self {
                 toolbar,
+                grid_inset,
+                grid_gap,
+                weekday_height,
                 month: Rect::new(bounds.origin.x, y, bounds.size.width, top),
                 agenda: Rect::new(
                     bounds.origin.x,
@@ -394,15 +426,16 @@ impl Frames {
         }
     }
     fn grid_cell(&self, index: usize) -> Rect {
-        let x = self.month.origin.x + 16.0;
-        let y = self.month.origin.y + 32.0;
-        let width = (self.month.size.width - 32.0).max(0.0) / 7.0;
-        let height = (self.month.size.height - 48.0).max(0.0) / 6.0;
+        let x = self.month.origin.x + self.grid_inset;
+        let top_inset = self.grid_inset + self.weekday_height + self.grid_gap;
+        let y = self.month.origin.y + top_inset.min(self.month.size.height);
+        let width = (self.month.size.width - 2.0 * self.grid_inset).max(0.0) / 7.0;
+        let height = (self.month.size.height - top_inset - self.grid_inset).max(0.0) / 6.0;
         Rect::new(
             x + (index % 7) as f32 * width,
             y + (index / 7) as f32 * height,
-            (width - 2.0).max(0.0),
-            (height - 2.0).max(0.0),
+            (width - self.grid_gap * 0.5).max(0.0),
+            (height - self.grid_gap * 0.5).max(0.0),
         )
     }
 }
@@ -421,23 +454,23 @@ impl View for CalendarView {
             model.last_clock = Instant::now();
         }
         context.request_redraw_at(model.last_clock + Duration::from_secs(60));
-        let frames = Frames::new(bounds, context.theme);
+        let frames = Frames::new(bounds, context.theme, context.text_measurer.font_scale());
         Surface::app().paint(bounds, context);
         Toolbar::new(toolbar).paint(frames.toolbar, context);
         Surface::sidebar().paint(frames.month, context);
         Surface::pane()
             .in_container(bounds)
             .paint_content(frames.month, context, |context| {
-                for (index, weekday) in WEEKDAYS.iter().enumerate() {
+                for (index, weekday) in weekdays(self.language()).iter().enumerate() {
                     let cell = frames.grid_cell(index);
                     Text::caption(*weekday)
                         .color(context.theme.colors.text_secondary)
                         .paint(
                             Rect::new(
-                                cell.origin.x + 8.0,
-                                frames.month.origin.y + 8.0,
+                                cell.origin.x,
+                                frames.month.origin.y + frames.grid_inset,
                                 cell.size.width,
-                                20.0,
+                                frames.weekday_height,
                             ),
                             context,
                         );
@@ -494,7 +527,8 @@ impl View for CalendarView {
             context.request_redraw_in(bounds);
             return EventResult::Consumed;
         }
-        let frames = Frames::new(bounds, context.theme());
+        let font_scale = context.measure_context().text_measurer.font_scale();
+        let frames = Frames::new(bounds, context.theme(), font_scale);
         let mut result = Toolbar::new(self.toolbar()).handle_event(frames.toolbar, event, context);
         let model = self.core.model.borrow();
         result = result.merge(Surface::pane().in_container(bounds).handle_content_event(
@@ -577,6 +611,7 @@ struct DayCell {
     today: bool,
     titles: Vec<String>,
     event_count: usize,
+    language: Language,
 }
 impl View for DayCell {
     fn measure(&self, c: Constraints, _: &mut MeasureContext<'_>) -> Size {
@@ -606,6 +641,14 @@ impl View for DayCell {
         } else {
             context.theme.colors.text_primary
         };
+        let scale = context.text_measurer.font_scale();
+        let inset = context.theme.spacing.extra_small;
+        let width = (bounds.size.width - 2.0 * inset).max(0.0);
+        let day_height = context.typography.style(TextRole::Label).line_height * scale;
+        let caption_height = context.typography.style(TextRole::Caption).line_height * scale;
+        let step = caption_height + inset;
+        let available = (bounds.size.height - 2.0 * inset - day_height).max(0.0);
+        let top = bounds.origin.y + inset;
         Text::label(self.date.day.to_string())
             .weight(if self.today || self.selected {
                 600
@@ -615,17 +658,23 @@ impl View for DayCell {
             .color(color)
             .paint(
                 Rect::new(
-                    bounds.origin.x + 6.0,
-                    bounds.origin.y + 4.0,
-                    (bounds.size.width - 12.0).max(0.0),
-                    20.0,
+                    bounds.origin.x + inset,
+                    top,
+                    width,
+                    day_height.min((bounds.size.height - 2.0 * inset).max(0.0)),
                 ),
                 context,
             );
-        let rows = (((bounds.size.height - 30.0) / 19.0).max(0.0) as usize).min(3);
+        let rows = ((available / step) as usize).min(3);
         for (index, title) in self.titles.iter().take(rows).enumerate() {
             let label = if index + 1 == rows && self.event_count > rows {
-                format!("+{} events", self.event_count - index)
+                let remaining = self.event_count - index;
+                match self.language {
+                    Language::English => {
+                        format!("+{}", event_count_label(remaining, self.language))
+                    }
+                    Language::Japanese => format!("ほか{remaining}件"),
+                }
             } else {
                 title.clone()
             };
@@ -633,34 +682,70 @@ impl View for DayCell {
                 .color(context.theme.colors.text_secondary)
                 .paint(
                     Rect::new(
-                        bounds.origin.x + 6.0,
-                        bounds.origin.y + 29.0 + index as f32 * 19.0,
-                        (bounds.size.width - 12.0).max(0.0),
-                        18.0,
+                        bounds.origin.x + inset,
+                        top + day_height + inset + index as f32 * step,
+                        width,
+                        caption_height,
                     ),
                     context,
                 );
         }
         if rows == 0 && !self.titles.is_empty() {
-            Text::caption(format!("{}", self.event_count))
+            let count = Text::caption(self.event_count.to_string())
                 .color(context.theme.colors.accent)
-                .paint(
-                    Rect::new(
-                        bounds.origin.x + bounds.size.width - 22.0,
-                        bounds.origin.y + 4.0,
-                        18.0,
-                        20.0,
-                    ),
+                .alignment(TextAlignment::End);
+            let mut measure = MeasureContext {
+                theme: context.theme,
+                typography: context.typography,
+                text_measurer: &mut *context.text_measurer,
+            };
+            let room = width * 0.5;
+            let size = count.measure(
+                Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+                &mut measure,
+            );
+            if size.width <= room
+                && size.height <= day_height
+                && size.height <= bounds.size.height - 2.0 * inset
+            {
+                count.paint(
+                    Rect::new(bounds.origin.x + inset + room, top, room, size.height),
                     context,
                 );
+            }
         }
     }
 }
-fn event_time(event: &Event) -> String {
+fn event_count_label(count: usize, language: Language) -> String {
+    match language {
+        Language::Japanese => format!("予定{count}件"),
+        Language::English if count == 1 => "1 event".into(),
+        Language::English => format!("{count} events"),
+    }
+}
+fn day_accessibility_label(
+    date: Date,
+    count: usize,
+    today: bool,
+    selected: bool,
+    language: Language,
+) -> String {
+    let mut label = date.day_heading(language);
+    label.push_str(language.text(", ", "、"));
+    label.push_str(&event_count_label(count, language));
+    if today {
+        label.push_str(language.text(", today", "、今日"));
+    }
+    if selected {
+        label.push_str(language.text(", selected", "、選択中"));
+    }
+    label
+}
+fn event_time(event: &Event, language: Language) -> String {
     event
         .time
         .map(|(a, b)| format!("{} – {}", time_label(a), time_label(b)))
-        .unwrap_or_else(|| "All day".into())
+        .unwrap_or_else(|| language.text("All day", "終日").into())
 }
 struct AgendaViewport(CalendarView);
 impl View for AgendaViewport {
@@ -774,6 +859,7 @@ impl View for AgendaRows {
 }
 
 struct Editor {
+    language: Language,
     id: Option<u64>,
     title: TextFieldInteractionState,
     date: TextFieldInteractionState,
@@ -806,11 +892,16 @@ fn field(value: String, placeholder: &str) -> (TextFieldInteractionState, TextFi
     (state, field)
 }
 impl Editor {
-    fn new(date: Date, event: Option<Event>, action: &Rc<Cell<Option<Action>>>) -> Self {
+    fn new(
+        date: Date,
+        event: Option<Event>,
+        action: &Rc<Cell<Option<Action>>>,
+        language: Language,
+    ) -> Self {
         let id = event.as_ref().map(|e| e.id);
         let (title, title_field) = field(
             event.as_ref().map(|e| e.title.clone()).unwrap_or_default(),
-            "Event title",
+            language.text("Event title", "予定のタイトル"),
         );
         let (date, date_field) = field(
             event.as_ref().map(|e| e.date).unwrap_or(date).to_string(),
@@ -824,18 +915,20 @@ impl Editor {
                 .as_ref()
                 .map(|e| e.location.clone())
                 .unwrap_or_default(),
-            "Add a location",
+            language.text("Add a location", "場所を追加"),
         );
         let all_day = State::new(event.as_ref().is_some_and(|e| e.time.is_none()));
-        let all_day_control = Checkbox::new(all_day.binding()).label("All day");
+        let all_day_control =
+            Checkbox::new(all_day.binding()).label(language.text("All day", "終日"));
         let notes = TextEditorInteractionState::new();
         notes.set_value(event.as_ref().map(|e| e.notes.clone()).unwrap_or_default());
         let notes_field = TextEditor::with_interaction(notes.clone())
-            .placeholder("Add notes")
+            .placeholder(language.text("Add notes", "メモを入力"))
             .line_wrap(true)
             .bordered(true);
         title.set_focused(true);
         Self {
+            language,
             id,
             title,
             date,
@@ -851,11 +944,26 @@ impl Editor {
             all_day_control: Rc::new(all_day_control),
             notes,
             notes_field: Rc::new(notes_field),
-            save: Rc::new(button("Save", Action::Save, action).style(ButtonStyle::Accent)),
-            cancel: Rc::new(button("Cancel", Action::Cancel, action)),
-            delete: Rc::new(button("Delete…", Action::Delete, action).style(ButtonStyle::Ghost)),
+            save: Rc::new(
+                button(language.text("Save", "保存"), Action::Save, action)
+                    .style(ButtonStyle::Accent),
+            ),
+            cancel: Rc::new(button(
+                language.text("Cancel", "キャンセル"),
+                Action::Cancel,
+                action,
+            )),
+            delete: Rc::new(
+                button(language.text("Delete…", "削除…"), Action::Delete, action)
+                    .style(ButtonStyle::Ghost),
+            ),
             confirm: Rc::new(
-                button("Delete Event", Action::ConfirmDelete, action).style(ButtonStyle::Danger),
+                button(
+                    language.text("Delete Event", "予定を削除"),
+                    Action::ConfirmDelete,
+                    action,
+                )
+                .style(ButtonStyle::Danger),
             ),
             confirm_delete: false,
             error: None,
@@ -863,20 +971,33 @@ impl Editor {
         }
     }
     fn event(&self, next_id: Result<u64, String>) -> Result<Event, String> {
-        let date =
-            Date::parse(&self.date.value()).ok_or("Use a valid date in YYYY-MM-DD format")?;
+        let language = self.language;
+        let date = Date::parse(&self.date.value()).ok_or(language.text(
+            "Use a valid date in YYYY-MM-DD format",
+            "日付を YYYY-MM-DD 形式で入力してください。",
+        ))?;
         let time = if self.all_day.get() {
             None
         } else {
             Some((
-                parse_time(&self.start.value()).ok_or("Use a start time in HH:MM format")?,
-                parse_time(&self.end.value()).ok_or("Use an end time in HH:MM format")?,
+                parse_time(&self.start.value()).ok_or(language.text(
+                    "Use a start time in HH:MM format",
+                    "開始時刻を HH:MM 形式で入力してください。",
+                ))?,
+                parse_time(&self.end.value()).ok_or(language.text(
+                    "Use an end time in HH:MM format",
+                    "終了時刻を HH:MM 形式で入力してください。",
+                ))?,
             ))
         };
         let event = Event {
             id: match self.id {
                 Some(id) => id,
-                None => next_id?,
+                None => next_id.map_err(|error| {
+                    language
+                        .text(&error, "予定を追加できませんでした。")
+                        .to_owned()
+                })?,
             },
             date,
             title: self.title.value().trim().to_owned(),
@@ -884,7 +1005,19 @@ impl Editor {
             location: self.location.value().trim().to_owned(),
             notes: self.notes.value(),
         };
-        event.validate()?;
+        event.validate().map_err(|problem| {
+            let japanese = match problem {
+                EventValidation::Date => "日付を YYYY-MM-DD 形式で入力してください。",
+                EventValidation::Title => {
+                    "タイトルを入力してください。長い場合は短くしてください。"
+                }
+                EventValidation::Description => "場所かメモが長すぎます。短くしてください。",
+                EventValidation::TimeOrder => {
+                    "終了時刻は、開始時刻より後の同じ日付の時刻を指定してください。"
+                }
+            };
+            language.text(problem.english(), japanese)
+        })?;
         Ok(event)
     }
     fn bounds(bounds: Rect) -> Rect {
@@ -901,11 +1034,12 @@ impl Editor {
         Rectangle::new()
             .color(RectangleColor::Custom(context.theme.shell.scrim))
             .paint(bounds, context);
+        let language = self.language;
         Dialog::new()
             .accessibility_label(if self.id.is_some() {
-                "Edit Event"
+                language.text("Edit Event", "予定を編集")
             } else {
-                "New Event"
+                language.text("New Event", "新規予定")
             })
             .content(EditorContent(self))
             .paint(Self::bounds(bounds), context);
@@ -935,28 +1069,43 @@ impl EditorContent<'_> {
 
     fn content(&self, theme: &Theme, width: f32) -> VStack {
         let editor = self.0;
+        let language = editor.language;
         let title = if editor.confirm_delete {
-            "Delete this event?"
+            language.text("Delete this event?", "この予定を削除しますか？")
         } else if editor.id.is_some() {
-            "Edit Event"
+            language.text("Edit Event", "予定を編集")
         } else {
-            "New Event"
+            language.text("New Event", "新規予定")
         };
         let body: Box<dyn View> = if editor.confirm_delete {
-            Box::new(Text::body(format!(
-                "“{}” will be removed from your calendar.",
-                editor.title.value()
-            )))
+            let title = editor.title.value();
+            let message = match language {
+                Language::English => format!("“{title}” will be removed from your calendar."),
+                Language::Japanese => format!("「{title}」をカレンダーから削除します。"),
+            };
+            Box::new(Text::body(message))
         } else {
             let mut fields = VStack::new()
                 .alignment(StackAlignment::Stretch)
                 .gap(StackGap::Medium)
-                .child(Self::labeled("Title", &editor.title_field))
-                .child(Self::labeled("Date · YYYY-MM-DD", &editor.date_field))
+                .child(Self::labeled(
+                    language.text("Title", "タイトル"),
+                    &editor.title_field,
+                ))
+                .child(Self::labeled(
+                    language.text("Date · YYYY-MM-DD", "日付（YYYY-MM-DD）"),
+                    &editor.date_field,
+                ))
                 .child(editor.all_day_control.clone());
             if !editor.all_day.get() {
-                let start = Self::labeled("Starts · HH:MM", &editor.start_field);
-                let end = Self::labeled("Ends · HH:MM", &editor.end_field);
+                let start = Self::labeled(
+                    language.text("Starts · HH:MM", "開始（HH:MM）"),
+                    &editor.start_field,
+                );
+                let end = Self::labeled(
+                    language.text("Ends · HH:MM", "終了（HH:MM）"),
+                    &editor.end_field,
+                );
                 if width >= theme.layout.compact_form_control_width * 2.0 + theme.spacing.medium {
                     fields = fields.child(
                         HStack::new()
@@ -970,12 +1119,17 @@ impl EditorContent<'_> {
                 }
             }
             fields = fields
-                .child(Self::labeled("Location", &editor.location_field))
+                .child(Self::labeled(
+                    language.text("Location", "場所"),
+                    &editor.location_field,
+                ))
                 .child(
                     VStack::new()
                         .alignment(StackAlignment::Stretch)
                         .gap(StackGap::ExtraSmall)
-                        .child(Text::label("Notes").tone(TextTone::Secondary))
+                        .child(
+                            Text::label(language.text("Notes", "メモ")).tone(TextTone::Secondary),
+                        )
                         .child(
                             editor
                                 .notes_field
@@ -1073,7 +1227,7 @@ mod tests {
             std::fs::create_dir(&directory).unwrap();
             let path = directory.join("events");
             Self {
-                view: CalendarView::with_store(Store::load(path.clone())),
+                view: CalendarView::with_store(Store::load(path.clone()), Language::English),
                 path,
             }
         }
@@ -1140,6 +1294,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn japanese_month_grid_and_event_editor_keep_labels_at_large_text_size() {
+        let view = CalendarView::with_store(Err("fixture storage".to_owned()), Language::Japanese);
+        let selected = Date::new(2026, 12, 6).unwrap();
+        {
+            let mut model = view.core.model.borrow_mut();
+            model.month = Date { day: 1, ..selected };
+            model.selected = selected;
+            model.today = selected;
+        }
+        let mut theme = Theme::LIGHT;
+        for style in [
+            &mut theme.typography.caption,
+            &mut theme.typography.label,
+            &mut theme.typography.title_small,
+        ] {
+            style.size *= 1.5;
+            style.line_height *= 1.5;
+        }
+        let mut text = TextMeasurer::new();
+        let mut list = DisplayList::new();
+        let mut nodes = Vec::new();
+        view.paint(
+            Fixture::bounds(),
+            &mut PaintContext::new(&mut list, &theme, &theme.typography, &mut text)
+                .with_accessibility_nodes(&mut nodes),
+        );
+        let weekday = list
+            .commands()
+            .iter()
+            .find_map(|draw| match draw {
+                DrawCommand::DrawText { command } if command.text == "日" => Some(command.bounds),
+                _ => None,
+            })
+            .expect("Japanese weekday");
+        let frames = Frames::new(Fixture::bounds(), &theme, 1.0);
+        assert!(
+            Frames::new(Fixture::bounds(), &Theme::LIGHT, 1.5).weekday_height
+                > Frames::new(Fixture::bounds(), &Theme::LIGHT, 1.0).weekday_height
+        );
+        assert!(weekday.origin.y + weekday.size.height <= frames.grid_cell(0).origin.y);
+        assert!(list.commands().iter().any(|draw| matches!(draw,
+            DrawCommand::DrawText { command } if command.text == "2026年12月")));
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.label.as_deref() == Some("12月6日（日）、予定0件、今日、選択中"))
+        );
+        let pending = Rc::new(Cell::new(None));
+        let editor = Editor::new(selected, None, &pending, Language::Japanese);
+        let error = editor.event(Ok(1)).unwrap_err();
+        assert_eq!(
+            error,
+            "タイトルを入力してください。長い場合は短くしてください。"
+        );
+        let (_, editor_nodes) = editor_snapshot(&editor, Fixture::bounds(), &theme);
+        assert!(
+            editor_nodes
+                .iter()
+                .any(|node| node.label.as_deref() == Some("保存"))
+        );
+        editor.title.set_value("打ち合わせ");
+        assert_eq!(editor.event(Ok(1)).unwrap().date.to_string(), "2026-12-06");
+    }
+
     fn editor_snapshot(
         editor: &Editor,
         bounds: Rect,
@@ -1169,6 +1388,7 @@ mod tests {
                     },
                     None,
                     &pending,
+                    Language::English,
                 );
                 editor.id = Some(1);
                 editor.error = Some("Use a valid date in YYYY-MM-DD format".into());
@@ -1294,6 +1514,7 @@ mod tests {
             },
             None,
             &pending,
+            Language::English,
         );
         let bounds = Fixture::bounds();
         let theme = Theme::LIGHT;
@@ -1474,7 +1695,7 @@ mod tests {
         let theme = Theme::current();
         for (w, h) in [(1100.0, 730.0), (760.0, 600.0), (640.0, 600.0)] {
             let bounds = Rect::new(0.0, 0.0, w, h);
-            let frames = Frames::new(bounds, &theme);
+            let frames = Frames::new(bounds, &theme, 1.0);
             for rect in [
                 frames.month,
                 frames.agenda,
@@ -1533,7 +1754,7 @@ mod tests {
                     assert!(node.bounds.origin.x >= 0.0);
                     assert!(node.bounds.origin.x + node.bounds.size.width <= width + 0.01);
                 }
-                let month = Frames::new(Rect::new(0.0, 0.0, width, 730.0), &theme).month;
+                let month = Frames::new(Rect::new(0.0, 0.0, width, 730.0), &theme, 1.0).month;
                 let clip =
                     list.commands()
                         .iter()
@@ -1641,6 +1862,7 @@ mod tests {
                     today: true,
                     titles: Vec::new(),
                     event_count: 0,
+                    language: Language::English,
                 }
                 .paint(
                     Rect::new(0.0, 0.0, 80.0, 80.0),
