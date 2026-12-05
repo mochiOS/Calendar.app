@@ -1,4 +1,5 @@
 use std::fmt;
+#[cfg(not(target_os = "mochios"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MONTHS: [&str; 12] = [
@@ -106,6 +107,10 @@ impl Date {
         std::array::from_fn(|i| Self::from_days(start + i as i64))
     }
     pub fn today() -> Option<Self> {
+        // Native wall-clock access is capability-checked and can fail during startup.
+        #[cfg(target_os = "mochios")]
+        let seconds = mochi_user_platform::time::utc_seconds().ok()?;
+        #[cfg(not(target_os = "mochios"))]
         let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         #[cfg(target_os = "linux")]
         {
