@@ -20,4 +20,4 @@ resources = ["appicon.svg"]
 [[binary]]
 path = "/system/applications/Calendar.app/entry.elf"
 kind = "application"
-requires = ["ipc.client", "ipc.server", "window.create", "system.time.read", "fs.read.user", "fs.write.user"]
+requires = ["ipc.client", "ipc.server", "window.create", "settings.read", "system.time.read", "fs.read.user", "fs.write.user"]
