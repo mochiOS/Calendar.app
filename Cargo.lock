@@ -194,6 +194,7 @@ name = "calendar"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "mochi-user-platform",
  "mochios-appcore",
 ]
 

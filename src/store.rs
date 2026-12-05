@@ -17,22 +17,41 @@ pub struct Event {
     pub location: String,
     pub notes: String,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum EventValidation {
+    Date,
+    Title,
+    Description,
+    TimeOrder,
+}
+
+impl EventValidation {
+    pub(crate) fn english(self) -> &'static str {
+        match self {
+            Self::Date => "Enter a valid date (YYYY-MM-DD)",
+            Self::Title => "Enter a title, or shorten it if it is too long",
+            Self::Description => "The location or notes are too long",
+            Self::TimeOrder => "The end time must be later than the start time on the same day",
+        }
+    }
+}
+
 impl Event {
-    pub fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), EventValidation> {
         if Date::new(self.date.year, self.date.month, self.date.day).is_none() {
-            return Err("Enter a valid date (YYYY-MM-DD)".into());
+            return Err(EventValidation::Date);
         }
         if self.title.trim().is_empty() || self.title.len() > 256 {
-            return Err("Enter a title, or shorten it if it is too long".into());
+            return Err(EventValidation::Title);
         }
         if self.location.len() > 1024 || self.notes.len() > 16384 {
-            return Err("The location or notes are too long".into());
+            return Err(EventValidation::Description);
         }
         if self
             .time
             .is_some_and(|(start, end)| start >= end || end >= 1440)
         {
-            return Err("The end time must be later than the start time on the same day".into());
+            return Err(EventValidation::TimeOrder);
         }
         Ok(())
     }
@@ -183,7 +202,7 @@ fn encode(events: &[Event]) -> Result<Vec<u8>, String> {
     let mut out = MAGIC.to_vec();
     out.extend_from_slice(&(events.len() as u32).to_le_bytes());
     for event in events {
-        event.validate()?;
+        event.validate().map_err(EventValidation::english)?;
         if event.id == 0 || !ids.insert(event.id) {
             return Err("Invalid event identifier".into());
         }

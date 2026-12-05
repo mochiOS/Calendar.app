@@ -15,7 +15,7 @@ impl App for CalendarApp {
         }
     }
     fn window(&self) -> WindowOptions {
-        WindowOptions::new("Calendar")
+        WindowOptions::new(self.view.language().text("Calendar", "カレンダー"))
             .size(1100.0, 730.0)
             .resizable(true)
     }

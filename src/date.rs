@@ -1,4 +1,6 @@
+use appcore::localization::Language;
 use std::fmt;
+#[cfg(not(target_os = "mochios"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MONTHS: [&str; 12] = [
@@ -15,7 +17,15 @@ pub const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
-pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const JAPANESE_WEEKDAYS: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
+
+pub fn weekdays(language: Language) -> &'static [&'static str; 7] {
+    match language {
+        Language::English => &WEEKDAYS,
+        Language::Japanese => &JAPANESE_WEEKDAYS,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Date {
@@ -59,8 +69,22 @@ impl Date {
             _ => 0,
         }
     }
-    pub fn month_title(self) -> String {
-        format!("{} {}", MONTHS[self.month as usize - 1], self.year)
+    pub fn month_title(self, language: Language) -> String {
+        match language {
+            Language::English => format!("{} {}", MONTHS[self.month as usize - 1], self.year),
+            Language::Japanese => format!("{}年{}月", self.year, self.month),
+        }
+    }
+    pub fn day_heading(self, language: Language) -> String {
+        let weekday = weekdays(language)[self.weekday()];
+        match language {
+            Language::English => format!(
+                "{weekday}, {} {}",
+                MONTHS[self.month as usize - 1],
+                self.day
+            ),
+            Language::Japanese => format!("{}月{}日（{weekday}）", self.month, self.day),
+        }
     }
     pub fn shift_month(self, delta: i32) -> Option<Self> {
         let month = self
@@ -106,6 +130,10 @@ impl Date {
         std::array::from_fn(|i| Self::from_days(start + i as i64))
     }
     pub fn today() -> Option<Self> {
+        // Native wall-clock access is capability-checked and can fail during startup.
+        #[cfg(target_os = "mochios")]
+        let seconds = mochi_user_platform::time::utc_seconds().ok()?;
+        #[cfg(not(target_os = "mochios"))]
         let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         #[cfg(target_os = "linux")]
         {
