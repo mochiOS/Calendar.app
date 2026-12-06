@@ -153,6 +153,7 @@ impl CalendarView {
         };
         ListRow::with_interaction(interaction, &event.title)
             .subtitle(detail)
+            .single_line(true)
             .adjacent_rows(index > 0, index + 1 < count)
             .on_select(move || action.set(Some(Action::Edit(id))))
     }
@@ -799,8 +800,14 @@ struct AgendaRows {
     viewport: Rect,
 }
 impl AgendaRows {
-    fn visible_range(&self, bounds: Rect, count: usize, theme: &Theme) -> std::ops::Range<usize> {
-        let stride = theme.layout.list_row_height + theme.spacing.extra_small;
+    fn row_height(context: &mut MeasureContext<'_>) -> f32 {
+        // A single line for each label keeps every virtualized row the same height.
+        ListRow::new("0").subtitle("0").single_line(true)
+            .measure(Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)), context)
+            .height
+    }
+
+    fn visible_range(&self, bounds: Rect, count: usize, stride: f32) -> std::ops::Range<usize> {
         let start = ((self.viewport.origin.y - bounds.origin.y) / stride)
             .floor()
             .max(0.0) as usize;
@@ -809,13 +816,12 @@ impl AgendaRows {
             .max(0.0) as usize;
         start.min(count)..end.saturating_add(1).min(count)
     }
-    fn row(bounds: Rect, index: usize, theme: &Theme) -> Rect {
+    fn row(bounds: Rect, index: usize, height: f32, theme: &Theme) -> Rect {
         Rect::new(
             bounds.origin.x + theme.spacing.medium,
-            bounds.origin.y
-                + index as f32 * (theme.layout.list_row_height + theme.spacing.extra_small),
+            bounds.origin.y + index as f32 * (height + theme.spacing.extra_small),
             (bounds.size.width - theme.spacing.medium * 2.0).max(0.0),
-            theme.layout.list_row_height,
+            height,
         )
     }
 }
@@ -829,8 +835,7 @@ impl View for AgendaRows {
             .unwrap_or(0);
         c.constrain(Size::new(
             c.maximum.width,
-            count as f32
-                * (context.theme.layout.list_row_height + context.theme.spacing.extra_small),
+            count as f32 * (Self::row_height(context) + context.theme.spacing.extra_small),
         ))
     }
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
@@ -840,8 +845,14 @@ impl View for AgendaRows {
             .as_ref()
             .map(|store| store.on_date(model.selected))
             .unwrap_or(&[]);
-        for index in self.visible_range(bounds, events.len(), context.theme) {
-            let row = Self::row(bounds, index, context.theme);
+        let height = Self::row_height(&mut MeasureContext {
+            theme: context.theme,
+            typography: context.typography,
+            text_measurer: &mut *context.text_measurer,
+        });
+        let stride = height + context.theme.spacing.extra_small;
+        for index in self.visible_range(bounds, events.len(), stride) {
+            let row = Self::row(bounds, index, height, context.theme);
             if row.intersection(self.viewport).is_some() {
                 self.view
                     .row_button(&events[index], index, events.len())
@@ -862,8 +873,10 @@ impl View for AgendaRows {
             .map(|store| store.on_date(model.selected))
             .unwrap_or(&[]);
         let mut result = EventResult::Ignored;
-        for index in self.visible_range(bounds, events.len(), context.theme()) {
-            let row = Self::row(bounds, index, context.theme());
+        let height = Self::row_height(&mut context.measure_context());
+        let stride = height + context.theme().spacing.extra_small;
+        for index in self.visible_range(bounds, events.len(), stride) {
+            let row = Self::row(bounds, index, height, context.theme());
             if row.intersection(self.viewport).is_some() {
                 result = result.merge(
                     self.view
@@ -1945,6 +1958,45 @@ mod tests {
     }
 
     #[test]
+    fn enlarged_agenda_rows_keep_both_lines_inside_the_click_target() {
+        let fixture = Fixture::new();
+        let mut model = fixture.view.core.model.borrow_mut();
+        let selected = model.selected;
+        model.store.as_mut().unwrap().save(vec![Event {
+            id: 1,
+            date: selected,
+            title: "Agenda review".into(),
+            time: Some((540, 600)),
+            location: String::new(),
+            notes: String::new(),
+        }]).unwrap();
+        drop(model);
+        for mut theme in [Theme::MATERIAL_LIGHT, Theme::MATERIAL_DARK] {
+            for style in [&mut theme.typography.label, &mut theme.typography.caption] {
+                style.size = 24.0;
+                style.line_height = 34.0;
+            }
+            let (display, nodes) = snapshot(&fixture.view, 1100.0, &theme);
+            let row = nodes.iter()
+                .find(|node| node.role == AccessibilityRole::ListItem
+                    && node.label.as_deref() == Some("Agenda review"))
+                .expect("agenda row").bounds;
+            assert!(row.size.height >= 68.0, "agenda row must fit both enlarged lines");
+            let labels: Vec<_> = display.commands().iter().filter_map(|draw| match draw {
+                DrawCommand::DrawText { command }
+                    if (command.text == "Agenda review" || command.text == "09:00 – 10:00")
+                        && command.bounds.origin.x >= row.origin.x => Some(command.bounds),
+                _ => None,
+            }).collect();
+            assert_eq!(labels.len(), 2);
+            for label in labels {
+                assert!(label.origin.y >= row.origin.y);
+                assert!(label.origin.y + label.size.height <= row.origin.y + row.size.height);
+            }
+        }
+    }
+
+    #[test]
     fn native_agenda_scroll_keeps_rows_bounded_and_opens_the_visible_event() {
         let fixture = Fixture::new();
         let selected = fixture.view.core.model.borrow().selected;
@@ -1969,7 +2021,13 @@ mod tests {
             .save(events)
             .unwrap();
         let theme = Theme::LIGHT;
-        let stride = theme.layout.list_row_height + theme.spacing.extra_small;
+        let mut text = TextMeasurer::new();
+        let height = AgendaRows::row_height(&mut MeasureContext {
+            theme: &theme,
+            typography: &theme.typography,
+            text_measurer: &mut text,
+        });
+        let stride = height + theme.spacing.extra_small;
         fixture
             .view
             .core
