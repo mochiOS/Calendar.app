@@ -1,12 +1,18 @@
 use crate::date::Date;
 use std::collections::HashSet;
+#[cfg(not(target_os = "mochios"))]
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(not(target_os = "mochios"))]
+use std::io::{Read, Write};
+#[cfg(not(target_os = "mochios"))]
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"MCAL0001";
 const MAX_EVENTS: usize = 10000;
-const MAX_FILE: u64 = 32 * 1024 * 1024;
+const MAX_FILE: usize = 32 * 1024 * 1024;
+#[cfg(target_os = "mochios")]
+const EVENTS_FILE: &str = "events-v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -61,80 +67,52 @@ impl Event {
 }
 
 pub struct Store {
-    path: PathBuf,
-    baseline: Vec<u8>,
-    present: bool,
+    storage: Storage,
+    baseline: Option<Vec<u8>>,
     pub events: Vec<Event>,
 }
+
 impl Store {
+    pub fn open() -> Result<Self, String> {
+        #[cfg(target_os = "mochios")]
+        {
+            let directory = appcore::ApplicationData::open()
+                .map_err(|error| format!("Cannot open calendar storage: {error}"))?;
+            Self::load_storage(Storage(directory))
+        }
+        #[cfg(not(target_os = "mochios"))]
+        {
+            Self::load(storage_path()?)
+        }
+    }
+
+    #[cfg(not(target_os = "mochios"))]
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let parent = path.parent().ok_or("Invalid calendar storage path")?;
-        fs::create_dir_all(parent).map_err(|e| format!("Cannot open calendar storage: {e}"))?;
-        let lock = path.with_extension("lock");
-        fs::create_dir(&lock)
-            .map_err(|e| format!("Calendar storage is busy or unavailable: {e}"))?;
-        let _lock = Lock(lock);
-        recover(&path).map_err(|e| format!("Cannot recover calendar: {e}"))?;
-        let baseline = read(&path).map_err(|e| format!("Cannot read calendar: {e}"))?;
-        let present = path.try_exists().map_err(|e| e.to_string())?;
-        let events = if !present { vec![] } else { decode(&baseline)? };
+        Self::load_storage(Storage(path))
+    }
+
+    fn load_storage(storage: Storage) -> Result<Self, String> {
+        let baseline = storage.read()?;
+        let events = baseline
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
-            path,
+            storage,
             baseline,
-            present,
             events,
         })
     }
+
     pub fn save(&mut self, mut events: Vec<Event>) -> Result<(), String> {
         let bytes = encode(&events)?;
-        let parent = self.path.parent().ok_or("Invalid calendar storage path")?;
-        fs::create_dir_all(parent).map_err(|e| format!("Cannot create calendar storage: {e}"))?;
-        let lock = self.path.with_extension("lock");
-        fs::create_dir(&lock)
-            .map_err(|e| format!("Calendar storage is busy or unavailable: {e}"))?;
-        let _lock = Lock(lock);
-        recover(&self.path).map_err(|e| e.to_string())?;
-        if self.path.try_exists().map_err(|e| e.to_string())? != self.present
-            || read(&self.path).map_err(|e| e.to_string())? != self.baseline
-        {
+        if !self.storage.replace(self.baseline.as_deref(), &bytes)? {
             return Err("Calendar changed in another window. Reopen Calendar before saving; your edit has been kept.".into());
-        }
-        let temporary = self.path.with_extension("new");
-        let backup = self.path.with_extension("previous");
-        // A leftover temporary file is never the committed calendar.
-        remove_if_present(&temporary).map_err(|e| e.to_string())?;
-        let result = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-            file.sync_all()?;
-            drop(file);
-            let original = match fs::rename(&self.path, &backup) {
-                Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
-            if let Err(error) = fs::rename(&temporary, &self.path) {
-                if original {
-                    fs::rename(&backup, &self.path)?;
-                }
-                return Err(error);
-            }
-            // The new file is committed; leftover backups are recovered on the next save.
-            let _ = remove_if_present(&backup);
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = remove_if_present(&temporary);
-            return Err(format!("Could not save calendar: {error}"));
         }
         events.sort_by_key(Event::sort_key);
         self.events = events;
-        self.baseline = bytes;
-        self.present = true;
+        self.baseline = Some(bytes);
         Ok(())
     }
     pub fn on_date(&self, date: Date) -> &[Event] {
@@ -152,31 +130,115 @@ impl Store {
             .ok_or_else(|| "Calendar is full".into())
     }
 }
+#[cfg(target_os = "mochios")]
+struct Storage(appcore::ApplicationData);
+
+#[cfg(target_os = "mochios")]
+impl Storage {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        self.0
+            .read(EVENTS_FILE, MAX_FILE)
+            .map_err(|error| format!("Cannot read calendar: {error}"))
+    }
+
+    fn replace(&self, expected: Option<&[u8]>, bytes: &[u8]) -> Result<bool, String> {
+        self.0
+            .replace_if_unchanged(EVENTS_FILE, MAX_FILE, expected, bytes)
+            .map_err(|error| format!("Could not save calendar: {error}"))
+    }
+}
+
+#[cfg(not(target_os = "mochios"))]
+struct Storage(PathBuf);
+
+#[cfg(not(target_os = "mochios"))]
+impl Storage {
+    fn lock(&self) -> Result<Lock, String> {
+        let parent = self.0.parent().ok_or("Invalid calendar storage path")?;
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Cannot open calendar storage: {error}"))?;
+        let path = self.0.with_extension("lock");
+        fs::create_dir(&path)
+            .map_err(|error| format!("Calendar storage is busy or unavailable: {error}"))?;
+        let lock = Lock(path);
+        recover(&self.0).map_err(|error| format!("Cannot recover calendar: {error}"))?;
+        Ok(lock)
+    }
+
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        let _lock = self.lock()?;
+        read(&self.0).map_err(|error| format!("Cannot read calendar: {error}"))
+    }
+
+    fn replace(&self, expected: Option<&[u8]>, bytes: &[u8]) -> Result<bool, String> {
+        let _lock = self.lock()?;
+        if read(&self.0).map_err(|error| error.to_string())?.as_deref() != expected {
+            return Ok(false);
+        }
+        let temporary = self.0.with_extension("new");
+        let backup = self.0.with_extension("previous");
+        // A leftover temporary file is never the committed calendar.
+        remove_if_present(&temporary).map_err(|e| e.to_string())?;
+        let result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            let original = match fs::rename(&self.0, &backup) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            if let Err(error) = fs::rename(&temporary, &self.0) {
+                if original {
+                    fs::rename(&backup, &self.0)?;
+                }
+                return Err(error);
+            }
+            // The new file is committed; leftover backups are recovered on the next save.
+            let _ = remove_if_present(&backup);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = remove_if_present(&temporary);
+            return Err(format!("Could not save calendar: {error}"));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(not(target_os = "mochios"))]
 struct Lock(PathBuf);
+#[cfg(not(target_os = "mochios"))]
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = fs::remove_dir(&self.0);
     }
 }
-fn read(path: &Path) -> io::Result<Vec<u8>> {
+#[cfg(not(target_os = "mochios"))]
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
-            file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_FILE {
+            file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_FILE {
                 return Err(io::Error::other("Calendar exceeds the storage limit"));
             }
-            Ok(bytes)
+            Ok(Some(bytes))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
+#[cfg(not(target_os = "mochios"))]
 fn recover(path: &Path) -> io::Result<()> {
     let backup = path.with_extension("previous");
     if backup.try_exists()? {
-        if path.try_exists()? {
-            let current = read(path)?;
+        if let Some(current) = read(path)? {
             decode(&current).map_err(io::Error::other)?;
             remove_if_present(&backup)
         } else {
@@ -186,6 +248,7 @@ fn recover(path: &Path) -> io::Result<()> {
         Ok(())
     }
 }
+#[cfg(not(target_os = "mochios"))]
 fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -216,7 +279,7 @@ fn encode(events: &[Event]) -> Result<Vec<u8>, String> {
             out.extend_from_slice(&(text.len() as u32).to_le_bytes());
             out.extend_from_slice(text.as_bytes());
         }
-        if out.len() as u64 > MAX_FILE {
+        if out.len() > MAX_FILE {
             return Err("Calendar exceeds the storage limit".into());
         }
     }
@@ -227,7 +290,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Event>, String> {
         "Calendar data is damaged or uses an unsupported version. The file has been left untouched."
             .to_owned()
     };
-    if bytes.len() as u64 > MAX_FILE || !bytes.starts_with(MAGIC) {
+    if bytes.len() > MAX_FILE || !bytes.starts_with(MAGIC) {
         return Err(invalid());
     }
     let mut input = &bytes[8..];
@@ -281,7 +344,8 @@ fn decode(bytes: &[u8]) -> Result<Vec<Event>, String> {
     Ok(events)
 }
 
-pub fn storage_path() -> Result<PathBuf, String> {
+#[cfg(not(target_os = "mochios"))]
+fn storage_path() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     {
         if let Some(root) = std::env::var_os("MOCHIOS_PREVIEW_CONFIG_ROOT") {

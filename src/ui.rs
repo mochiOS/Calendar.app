@@ -1,5 +1,5 @@
 use crate::date::{Date, parse_time, time_label, weekdays};
-use crate::store::{Event, EventValidation, Store, storage_path};
+use crate::store::{Event, EventValidation, Store};
 use appcore::localization::Language;
 use appcore::prelude::*;
 use appcore::viewkit::event::{EventContext, EventResult, ViewEvent};
@@ -55,7 +55,7 @@ fn button(label: &str, action: Action, pending: &Rc<Cell<Option<Action>>>) -> Bu
 }
 impl CalendarView {
     pub fn new() -> Self {
-        let loaded = storage_path().and_then(Store::load);
+        let loaded = Store::open();
         Self::with_store(loaded, Language::current())
     }
     fn with_store(loaded: Result<Store, String>, language: Language) -> Self {
