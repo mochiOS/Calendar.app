@@ -121,6 +121,7 @@ impl CalendarView {
                 event_count: events.len(),
                 language: self.language(),
             })
+            .keyboard_focusable(date == selected)
             .accessibility_selected(date == selected)
             .accessibility_label(day_accessibility_label(
                 date,
@@ -568,36 +569,53 @@ impl View for CalendarView {
                 .content(self.agenda(context.theme()))
                 .handle_event(frames.agenda, event, context),
         );
-        match event {
-            ViewEvent::KeyPressed { key, modifiers } => {
-                let model = self.core.model.borrow();
-                let selected = match key {
-                    Key::ArrowLeft => model.selected.add_days(-1),
-                    Key::ArrowRight => model.selected.add_days(1),
-                    Key::ArrowUp => model.selected.add_days(-7),
-                    Key::ArrowDown => model.selected.add_days(7),
-                    _ => None,
-                };
-                let action = if let Some(date) = selected {
-                    Some(Action::Select(date))
-                } else {
-                    match key {
-                        Key::Home => Some(Action::Today),
-                        Key::PageUp => Some(Action::Previous),
-                        Key::PageDown => Some(Action::Next),
-                        Key::Character('n' | 'N') if modifiers.shortcut() => Some(Action::New),
-                        _ => None,
-                    }
-                };
-                if let Some(action) = action {
-                    self.core.action.set(Some(action));
-                    result = EventResult::Consumed;
-                }
+        let mut focus_selected_day = matches!(self.core.action.get(), Some(Action::Select(_)));
+        if !result.is_consumed()
+            && let ViewEvent::KeyPressed { key, modifiers } = event
+        {
+            let model = self.core.model.borrow();
+            let selected = match key {
+                Key::ArrowLeft => model.selected.add_days(-1),
+                Key::ArrowRight => model.selected.add_days(1),
+                Key::ArrowUp => model.selected.add_days(-7),
+                Key::ArrowDown => model.selected.add_days(7),
+                _ => None,
+            };
+            let action = selected.map(Action::Select).or_else(|| match key {
+                Key::Home => Some(Action::Today),
+                Key::PageUp => Some(Action::Previous),
+                Key::PageDown => Some(Action::Next),
+                Key::Character('n' | 'N') if modifiers.shortcut() => Some(Action::New),
+                _ => None,
+            });
+            if let Some(action) = action {
+                focus_selected_day |= matches!(
+                    action,
+                    Action::Select(_) | Action::Today | Action::Previous | Action::Next
+                ) && self
+                    .core
+                    .days
+                    .borrow()
+                    .values()
+                    .any(ButtonInteractionState::is_focused);
+                self.core.action.set(Some(action));
+                result = EventResult::Consumed;
             }
-            _ => {}
         }
         if self.core.action.get().is_some() {
             self.apply_action();
+            if focus_selected_day {
+                let date = self.core.model.borrow().selected;
+                let control = self
+                    .core
+                    .days
+                    .borrow_mut()
+                    .entry(date)
+                    .or_default()
+                    .identity();
+                // The selected button belongs to the new grid when crossing a month.
+                context.request_keyboard_focus_after_layout(control);
+            }
             context.request_redraw_in(bounds);
         }
         result
@@ -1690,6 +1708,123 @@ mod tests {
         );
         assert_eq!(f.view.core.model.borrow().month.to_string(), "2027-01-01");
     }
+    #[test]
+    fn the_selected_day_is_the_single_tab_stop_and_focus_follows_month_navigation() {
+        use appcore::viewkit::event::EventDispatcher;
+        use appcore::viewkit::platform::{ButtonState, PlatformEvent};
+
+        for (theme, language) in [
+            (Theme::MATERIAL_LIGHT, Language::Japanese),
+            (Theme::MATERIAL_DARK, Language::English),
+        ] {
+            let view = CalendarView::with_store(Err("fixture storage".into()), language);
+            let initial = Date::parse("2026-12-31").unwrap();
+            view.core.action.set(Some(Action::Select(initial)));
+            view.apply_action();
+            view.core.model.borrow_mut().today = initial;
+
+            let bounds = Fixture::bounds();
+            let modifiers = KeyModifiers::default();
+            let mut text = TextMeasurer::new();
+            let mut context = EventContext::new(&theme, &theme.typography, &mut text);
+            let mut dispatcher = EventDispatcher::default();
+            let mut send = |event, dispatcher: &mut EventDispatcher| {
+                dispatcher.dispatch(&view, bounds, &event, &mut context)
+            };
+            let focused_day = || {
+                view.core
+                    .days
+                    .borrow()
+                    .iter()
+                    .find_map(|(date, state)| state.is_focused().then_some(*date))
+            };
+            let date_tab_stops = || {
+                let (_, nodes) = snapshot(&view, bounds.size.width, &theme);
+                let days = view.core.days.borrow();
+                nodes
+                    .iter()
+                    .filter(|node| node.focusable && node.enabled)
+                    .filter_map(|node| {
+                        days.iter().find_map(|(date, state)| {
+                            (node.identity == Some(state.identity())).then_some(*date)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let key = |key| PlatformEvent::KeyPressed { key, modifiers };
+            send(PlatformEvent::Focused(true), &mut dispatcher);
+            let (_, nodes) = snapshot(&view, bounds.size.width, &theme);
+            dispatcher.set_accessibility_nodes(&nodes);
+            assert_eq!(date_tab_stops(), [initial]);
+            for _ in 0..nodes.len() {
+                send(key(Key::Tab), &mut dispatcher);
+                if focused_day().is_some() {
+                    break;
+                }
+            }
+            assert_eq!(focused_day(), Some(initial));
+
+            send(key(Key::ArrowRight), &mut dispatcher);
+            let next = Date::parse("2027-01-01").unwrap();
+            assert_eq!(view.core.model.borrow().selected, next);
+            assert_eq!(date_tab_stops(), [next]);
+            let (_, nodes) = snapshot(&view, bounds.size.width, &theme);
+            dispatcher.set_accessibility_nodes(&nodes);
+            send(
+                PlatformEvent::KeyReleased {
+                    key: Key::ArrowRight,
+                    modifiers,
+                },
+                &mut dispatcher,
+            );
+            assert_eq!(focused_day(), Some(next));
+            let (_, nodes) = snapshot(&view, bounds.size.width, &theme);
+            let focused = nodes
+                .iter()
+                .find(|node| node.focused && node.selected)
+                .unwrap();
+            let expected_label = day_accessibility_label(next, 0, false, true, language);
+            assert_eq!(focused.label.as_deref(), Some(expected_label.as_str()));
+
+            send(key(Key::Tab), &mut dispatcher);
+            assert_eq!(focused_day(), None, "Tab leaves the dates after one stop");
+
+            let clicked = Date::parse("2027-01-08").unwrap();
+            let id = view.core.days.borrow()[&clicked].identity();
+            let target = nodes.iter().find(|node| node.identity == Some(id)).unwrap();
+            assert!(!target.focusable && target.enabled);
+            send(
+                PlatformEvent::PointerMoved {
+                    x: target.bounds.origin.x + target.bounds.size.width * 0.5,
+                    y: target.bounds.origin.y + target.bounds.size.height * 0.5,
+                },
+                &mut dispatcher,
+            );
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                send(
+                    PlatformEvent::PointerButton {
+                        button: PointerButton::Primary,
+                        state,
+                    },
+                    &mut dispatcher,
+                );
+            }
+            assert_eq!(view.core.model.borrow().selected, clicked);
+            assert_eq!(date_tab_stops(), [clicked]);
+            let (_, nodes) = snapshot(&view, bounds.size.width, &theme);
+            dispatcher.set_accessibility_nodes(&nodes);
+            send(
+                PlatformEvent::KeyReleased {
+                    key: Key::Tab,
+                    modifiers,
+                },
+                &mut dispatcher,
+            );
+            assert_eq!(focused_day(), Some(clicked));
+        }
+    }
+
     #[test]
     fn layout_stays_within_wide_and_stacked_windows_and_icon_decodes() {
         let theme = Theme::current();
