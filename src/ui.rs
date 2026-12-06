@@ -1765,27 +1765,42 @@ mod tests {
             }
             assert_eq!(focused_day(), Some(initial));
 
-            send(key(Key::ArrowRight), &mut dispatcher);
-            let next = Date::parse("2027-01-01").unwrap();
-            assert_eq!(view.core.model.borrow().selected, next);
-            assert_eq!(date_tab_stops(), [next]);
-            let (_, nodes) = snapshot(&view, bounds.size.width, &theme);
-            dispatcher.set_accessibility_nodes(&nodes);
-            send(
-                PlatformEvent::KeyReleased {
-                    key: Key::ArrowRight,
-                    modifiers,
-                },
-                &mut dispatcher,
-            );
-            assert_eq!(focused_day(), Some(next));
-            let (_, nodes) = snapshot(&view, bounds.size.width, &theme);
-            let focused = nodes
-                .iter()
-                .find(|node| node.focused && node.selected)
-                .unwrap();
-            let expected_label = day_accessibility_label(next, 0, false, true, language);
-            assert_eq!(focused.label.as_deref(), Some(expected_label.as_str()));
+            let has_ring = |display: &DisplayList, day: Rect| {
+                display.commands().iter().any(|command| match command {
+                    DrawCommand::StrokeRoundedRect { rect, color, .. }
+                    | DrawCommand::StrokeInsideRoundedRect { rect, color, .. } => {
+                        rect.origin.x < day.origin.x && rect.origin.x >= day.origin.x - 8.0
+                            && rect.origin.y < day.origin.y && rect.origin.y >= day.origin.y - 8.0
+                            && rect.size.width > day.size.width
+                            && rect.size.height > day.size.height
+                            && color.contrast_ratio(theme.colors.background) >= 3.0
+                    }
+                    _ => false,
+                })
+            };
+            let mut nodes = nodes;
+            for (navigation, expected) in [
+                (Key::ArrowRight, "2027-01-01"),
+                (Key::PageDown, "2027-02-01"),
+                (Key::PageUp, "2027-01-01"),
+            ] {
+                // The real guest can deliver key-up before the rebuilt month is drawn.
+                send(key(navigation), &mut dispatcher);
+                send(PlatformEvent::KeyReleased { key: navigation, modifiers }, &mut dispatcher);
+                let next = Date::parse(expected).unwrap();
+                assert_eq!(view.core.model.borrow().selected, next);
+                assert_eq!(date_tab_stops(), [next]);
+                let (_, updated) = snapshot(&view, bounds.size.width, &theme);
+                dispatcher.set_accessibility_nodes(&updated);
+                send(PlatformEvent::RedrawRequested, &mut dispatcher);
+                assert_eq!(focused_day(), Some(next));
+                let (display, updated) = snapshot(&view, bounds.size.width, &theme);
+                let focused = updated.iter().find(|node| node.focused && node.selected).unwrap();
+                let expected_label = day_accessibility_label(next, 0, false, true, language);
+                assert_eq!(focused.label.as_deref(), Some(expected_label.as_str()));
+                assert!(has_ring(&display, focused.bounds), "keyboard focus must stay visible after a month change");
+                nodes = updated;
+            }
 
             send(key(Key::Tab), &mut dispatcher);
             assert_eq!(focused_day(), None, "Tab leaves the dates after one stop");
@@ -1822,6 +1837,9 @@ mod tests {
                 &mut dispatcher,
             );
             assert_eq!(focused_day(), Some(clicked));
+            let (display, nodes) = snapshot(&view, bounds.size.width, &theme);
+            let focused = nodes.iter().find(|node| node.focused && node.selected).unwrap();
+            assert!(!has_ring(&display, focused.bounds), "pointer selection must not display the keyboard ring");
         }
     }
 
