@@ -2038,7 +2038,9 @@ mod tests {
             .iter()
             .filter(|n| n.role == AccessibilityRole::ListItem)
             .collect();
-        assert!(!rows.is_empty() && rows.len() <= 12);
+        // Snapshot viewport plus one overscan row.
+        let limit = (730.0 / stride).ceil() as usize + 1;
+        assert!(!rows.is_empty() && rows.len() <= limit);
         assert_eq!(rows[0].label.as_deref(), Some("Event 0101"));
         fixture.click_named("Event 0101", AccessibilityRole::ListItem);
         assert_eq!(
