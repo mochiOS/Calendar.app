@@ -16,7 +16,7 @@ impl App for CalendarApp {
     }
     fn window(&self) -> WindowOptions {
         WindowOptions::new(self.view.language().text("Calendar", "カレンダー"))
-            .size(1100.0, 730.0)
+            .size_profile(appcore::viewkit::app::WindowProfile::Schedule)
             .resizable(true)
     }
     fn body(&self, _: &ViewContext) -> Self::Body {
