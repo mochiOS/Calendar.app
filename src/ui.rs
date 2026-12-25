@@ -1,3 +1,5 @@
+use appcore::viewkit::theme::component_metrics::calendar as ui_size;
+use appcore::viewkit::theme::SpacingTokens as UiSpacing;
 use crate::date::{Date, parse_time, time_label, weekdays};
 use crate::store::{Event, EventValidation, Store};
 use appcore::localization::Language;
@@ -395,8 +397,8 @@ impl Frames {
         );
         let y = toolbar.origin.y + toolbar.size.height;
         let height = (bounds.size.height - toolbar.size.height).max(0.0);
-        if bounds.size.width >= 760.0 {
-            let side = (bounds.size.width * 0.3).clamp(280.0, 360.0);
+        if bounds.size.width >= ui_size::SPLIT_WIDTH {
+            let side = (bounds.size.width * ui_size::AGENDA_RATIO).clamp(ui_size::AGENDA_MIN, ui_size::AGENDA_MAX);
             Self {
                 toolbar,
                 grid_inset,
@@ -411,7 +413,7 @@ impl Frames {
                 agenda: Rect::new(bounds.origin.x + bounds.size.width - side, y, side, height),
             }
         } else {
-            let top = (height * 0.60).max(0.0);
+            let top = (height * ui_size::MONTH_RATIO).max(0.0);
             Self {
                 toolbar,
                 grid_inset,
@@ -1052,8 +1054,8 @@ impl Editor {
         Ok(event)
     }
     fn bounds(bounds: Rect) -> Rect {
-        let width = 520.0_f32.min((bounds.size.width - 32.0).max(0.0));
-        let height = 596.0_f32.min((bounds.size.height - 32.0).max(0.0));
+        let width = ui_size::EDITOR_WIDTH.min((bounds.size.width - UiSpacing::DEFAULT.double_extra_large).max(0.0));
+        let height = ui_size::EDITOR_HEIGHT.min((bounds.size.height - UiSpacing::DEFAULT.double_extra_large).max(0.0));
         Rect::new(
             bounds.origin.x + (bounds.size.width - width) / 2.0,
             bounds.origin.y + (bounds.size.height - height) / 2.0,
