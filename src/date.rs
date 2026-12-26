@@ -149,7 +149,12 @@ impl Date {
                 );
             }
         }
-        // Match Binder's current native clock, which uses UTC civil dates.
+        #[cfg(target_os = "mochios")]
+        {
+            let local = appcore::localization::system_locale().1.at(seconds)?;
+            Self::new(local.year.try_into().ok()?, local.month as u8, local.day as u8)
+        }
+        #[cfg(not(target_os = "mochios"))]
         Self::from_days((seconds / 86400).try_into().ok()?)
     }
 }
