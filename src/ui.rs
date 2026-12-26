@@ -511,20 +511,11 @@ impl View for CalendarView {
         context: &mut EventContext<'_>,
     ) -> EventResult {
         if self.core.editor.borrow().is_some() {
+            let result = self.core.editor.borrow().as_ref().unwrap()
+                .handle_event(bounds, event, context);
+            if !result.is_consumed()
+                && matches!(event, ViewEvent::KeyPressed { key: Key::Escape, .. })
             {
-                let editor = self.core.editor.borrow();
-                editor
-                    .as_ref()
-                    .unwrap()
-                    .handle_event(bounds, event, context);
-            }
-            if matches!(
-                event,
-                ViewEvent::KeyPressed {
-                    key: Key::Escape,
-                    ..
-                }
-            ) {
                 self.core.action.set(Some(Action::Cancel));
             }
             self.apply_action();
@@ -1597,6 +1588,30 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn escape_cancels_composition_before_dismissing_the_event_editor() {
+        let f = Fixture::new();
+        f.new_event();
+        f.event(ViewEvent::TextInput { text: "Draft".into() });
+        let toggle = || f.event(ViewEvent::KeyPressed {
+            key: Key::Space,
+            modifiers: KeyModifiers::from_bits(KeyModifiers::CONTROL),
+        });
+        let escape = || f.event(ViewEvent::KeyPressed {
+            key: Key::Escape,
+            modifiers: KeyModifiers::default(),
+        });
+        toggle();
+        f.event(ViewEvent::TextInput { text: "ka".into() });
+        escape();
+        let editor = f.view.core.editor.borrow();
+        assert_eq!(editor.as_ref().unwrap().title.value(), "Draft");
+        drop(editor);
+        toggle();
+        escape();
+        assert!(f.view.core.editor.borrow().is_none());
     }
 
     #[test]
